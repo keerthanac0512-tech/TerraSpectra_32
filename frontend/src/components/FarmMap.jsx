@@ -1,4 +1,3 @@
-
 import { useMemo, useRef, useState } from "react";
 
 import Map from "react-map-gl/mapbox";
@@ -19,7 +18,8 @@ const INITIAL_VIEW_STATE = {
   bearing: 0
 };
 
-// Check whether a point is inside the farm polygon
+
+// Check whether a point is inside a polygon
 function isPointInsidePolygon(point, polygonPoints) {
   const [x, y] = point;
   let inside = false;
@@ -36,28 +36,29 @@ function isPointInsidePolygon(point, polygonPoints) {
       yi > y !== yj > y &&
       x < ((xj - xi) * (y - yi)) / (yj - yi) + xi;
 
-    if (intersects) {
-      inside = !inside;
-    }
+    if (intersects) inside = !inside;
   }
 
   return inside;
 }
 
-function FarmMap({ farmData, setFarmData }) {
+
+function FarmMap({
+  farmData,
+  setFarmData,
+  predictionMap = null
+}) {
+
   const mapRef = useRef(null);
   const dragRef = useRef(null);
 
   const [selectedFarm, setSelectedFarm] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
 
-  // Current farm boundary
   const ring = farmData.features[0].geometry.coordinates[0];
 
-  // Calculate farm area in acres
   const acreage = area(polygon([ring])) / 4046.8564224;
 
-  // Calculate approximate center coordinates
   const coordinates = ring.slice(0, -1);
 
   const centerLatitude =
@@ -68,8 +69,56 @@ function FarmMap({ farmData, setFarmData }) {
     coordinates.reduce((sum, point) => sum + point[0], 0) /
     coordinates.length;
 
+
+  // Generate prediction points from the model output
+  const predictionPoints = useMemo(() => {
+
+    if (!predictionMap || predictionMap.length === 0) {
+      return [];
+    }
+
+    const rows = predictionMap.length;
+    const cols = predictionMap[0].length;
+
+    const minLng = Math.min(...coordinates.map(p => p[0]));
+    const maxLng = Math.max(...coordinates.map(p => p[0]));
+
+    const minLat = Math.min(...coordinates.map(p => p[1]));
+    const maxLat = Math.max(...coordinates.map(p => p[1]));
+
+    const points = [];
+
+    for (let row = 0; row < rows; row++) {
+
+      for (let col = 0; col < cols; col++) {
+
+        const lng =
+          minLng + ((col + 0.5) / cols) * (maxLng - minLng);
+
+        const lat =
+          maxLat - ((row + 0.5) / rows) * (maxLat - minLat);
+
+        if (!isPointInsidePolygon([lng, lat], coordinates)) {
+          continue;
+        }
+
+        const prediction = predictionMap[row][col];
+
+        points.push({
+          position: [lng, lat],
+          prediction
+        });
+      }
+    }
+
+    return points;
+
+  }, [predictionMap, farmData]);
+
+
   // Create Deck.gl layers
   const layers = useMemo(() => {
+
     const currentRing =
       farmData.features[0].geometry.coordinates[0];
 
@@ -81,18 +130,39 @@ function FarmMap({ farmData, setFarmData }) {
     );
 
     return [
+
+      // Farm boundary
       new GeoJsonLayer({
         id: "farm-boundary",
         data: farmData,
         filled: true,
         stroked: true,
-        getFillColor: [46, 125, 50, 45],
+        getFillColor: [46, 125, 50, 20],
         getLineColor: [46, 160, 67, 255],
         getLineWidth: 3,
         lineWidthMinPixels: 2,
         pickable: true
       }),
 
+      // Crop health prediction overlay
+      new ScatterplotLayer({
+        id: "crop-health-predictions",
+        data: predictionPoints,
+        getPosition: d => d.position,
+
+        getRadius: 3.5,
+        radiusUnits: "pixels",
+
+        getFillColor: d =>
+          d.prediction === 1
+            ? [220, 40, 40, 210]
+            : [30, 180, 70, 210],
+
+        stroked: false,
+        pickable: true
+      }),
+
+      // Farm editing handles
       new ScatterplotLayer({
         id: "farm-edit-handles",
         data: vertices,
@@ -105,11 +175,15 @@ function FarmMap({ farmData, setFarmData }) {
         stroked: true,
         pickable: false
       })
-    ];
-  }, [farmData]);
 
-  // Get mouse position relative to the map
+    ];
+
+  }, [farmData, predictionPoints]);
+
+
+  // Get mouse position
   function getMapCoordinates(event) {
+
     const map = mapRef.current?.getMap();
 
     if (!map) return null;
@@ -125,8 +199,10 @@ function FarmMap({ farmData, setFarmData }) {
     };
   }
 
-  // Start moving the farm or resizing a corner
+
+  // Start moving or resizing farm
   function handlePointerDown(event) {
+
     if (event.button !== 0) return;
 
     const result = getMapCoordinates(event);
@@ -138,26 +214,28 @@ function FarmMap({ farmData, setFarmData }) {
     const projectedVertices = ring
       .slice(0, -1)
       .map(position => {
+
         const point = map.project(position);
 
         return [point.x, point.y];
+
       });
 
-    // Check if a corner handle was selected
     const vertexIndex = projectedVertices.findIndex(([x, y]) => {
+
       const distance = Math.hypot(
         pixel[0] - x,
         pixel[1] - y
       );
 
       return distance < 14;
+
     });
 
     const clickedCoordinate = map.unproject(pixel);
 
     if (vertexIndex !== -1) {
 
-      // Resize individual corner
       dragRef.current = {
         type: "vertex",
         vertexIndex,
@@ -168,7 +246,6 @@ function FarmMap({ farmData, setFarmData }) {
       isPointInsidePolygon(pixel, projectedVertices)
     ) {
 
-      // Move entire farm
       dragRef.current = {
         type: "polygon",
         startCoordinate: [
@@ -193,8 +270,10 @@ function FarmMap({ farmData, setFarmData }) {
     event.preventDefault();
   }
 
-  // Update farm boundary while dragging
+
+  // Update farm boundary
   function handlePointerMove(event) {
+
     if (!dragRef.current) return;
 
     const result = getMapCoordinates(event);
@@ -220,7 +299,6 @@ function FarmMap({ farmData, setFarmData }) {
         current.lat
       ];
 
-      // Keep polygon closed
       if (index === 0) {
         newRing[newRing.length - 1] = [
           current.lng,
@@ -239,15 +317,16 @@ function FarmMap({ farmData, setFarmData }) {
         current.lat - drag.startCoordinate[1];
 
       for (let i = 0; i < newRing.length; i++) {
+
         newRing[i] = [
           drag.originalRing[i][0] + deltaLng,
           drag.originalRing[i][1] + deltaLat
         ];
+
       }
 
     }
 
-    // Send updated boundary to App.jsx
     setFarmData(previous => ({
       ...previous,
       features: previous.features.map((feature, index) =>
@@ -264,8 +343,10 @@ function FarmMap({ farmData, setFarmData }) {
     }));
   }
 
+
   // Finish dragging
   function handlePointerUp(event) {
+
     if (!dragRef.current) return;
 
     const map = mapRef.current?.getMap();
@@ -285,7 +366,9 @@ function FarmMap({ farmData, setFarmData }) {
     }
   }
 
+
   return (
+
     <div
       style={{
         position: "relative",
@@ -301,7 +384,6 @@ function FarmMap({ farmData, setFarmData }) {
       onPointerCancel={handlePointerUp}
     >
 
-      {/* Map and Deck.gl layers */}
       <DeckGL
         initialViewState={INITIAL_VIEW_STATE}
         controller={!isDragging}
@@ -314,6 +396,7 @@ function FarmMap({ farmData, setFarmData }) {
           height: "100%"
         }}
       >
+
         <Map
           ref={mapRef}
           mapboxAccessToken={import.meta.env.VITE_MAPBOX_TOKEN}
@@ -324,7 +407,59 @@ function FarmMap({ farmData, setFarmData }) {
             height: "100%"
           }}
         />
+
       </DeckGL>
+
+
+      {/* Prediction legend */}
+      <div
+        style={{
+          position: "absolute",
+          top: "15px",
+          right: "15px",
+          zIndex: 10,
+          background: "white",
+          padding: "12px",
+          borderRadius: "8px",
+          fontSize: "12px",
+          boxShadow: "0 2px 8px rgba(0,0,0,0.15)"
+        }}
+      >
+
+        <strong>Crop Health Legend</strong>
+
+        <p style={{ margin: "8px 0" }}>
+          <span style={{
+            display: "inline-block",
+            width: "11px",
+            height: "11px",
+            borderRadius: "50%",
+            background: "rgb(30,180,70)",
+            marginRight: "7px"
+          }}></span>
+          Healthy
+        </p>
+
+        <p style={{ margin: 0 }}>
+          <span style={{
+            display: "inline-block",
+            width: "11px",
+            height: "11px",
+            borderRadius: "50%",
+            background: "rgb(220,40,40)",
+            marginRight: "7px"
+          }}></span>
+          Stressed
+        </p>
+
+        <small>
+          {predictionPoints.length > 0
+            ? `${predictionPoints.length} prediction points`
+            : "Run tiled prediction to display results"}
+        </small>
+
+      </div>
+
 
       {/* Editing instructions */}
       <div
@@ -345,8 +480,10 @@ function FarmMap({ farmData, setFarmData }) {
         <p>Drag a white corner to reshape it.</p>
       </div>
 
-      {/* Dynamic farm information */}
+
+      {/* Farm information */}
       {selectedFarm && (
+
         <div
           style={{
             position: "absolute",
@@ -360,6 +497,7 @@ function FarmMap({ farmData, setFarmData }) {
             boxShadow: "0 3px 12px rgba(0,0,0,0.2)"
           }}
         >
+
           <button
             onClick={() => setSelectedFarm(false)}
             style={{
@@ -399,11 +537,15 @@ function FarmMap({ farmData, setFarmData }) {
             <strong>Status:</strong>{" "}
             {farmData.features[0].properties.status}
           </p>
+
         </div>
+
       )}
 
     </div>
+
   );
+
 }
 
 export default FarmMap;
